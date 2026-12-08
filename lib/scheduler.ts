@@ -260,8 +260,11 @@ function chooseMixedSplit(
  * dropped and never play, so some rows are still completely unplayed. This
  * picks the cheapest row instead of blindly wrapping to row 0, with the
  * natural row winning every tie so a full-participation session is unchanged.
+ *
+ * Returns every row, best first: the greedy path plays the first, and the
+ * sit-out planner works down the list when the first leads nowhere level.
  */
-function pickRow(
+function rankRows(
   base: Team[][],
   turn: number,
   ghost: number,
@@ -277,7 +280,7 @@ function pickRow(
   recent?: RecentGame,
   /** breaks what is left of a tie; without it the natural row wins */
   rng?: () => number,
-): number {
+): number[] {
   const rows = base.length;
   const natural = turn % rows;
   /**
@@ -288,7 +291,7 @@ function pickRow(
    * wins and the cycle still pairs everybody with everybody once.
    */
   const firstCycle = turn < rows;
-  if (firstCycle && !rng) return natural;
+  if (firstCycle && !rng) return Array.from({ length: rows }, (_, k) => (natural + k) % rows);
 
   /**
    * Three keys, in the order they matter to somebody standing on the court.
@@ -315,30 +318,48 @@ function pickRow(
    * not settled by row order.
    */
   const toss = Array.from({ length: rows }, (_, k) => (rng ? rng() : k));
+  /**
+   * Opponent counts summed over every pair of players a row puts on court.
+   * A circle row holds the whole field, so "on court" is everybody but the
+   * ghost's partner, and that sum is the field's total less that one player's
+   * share — worked out once here instead of pair by pair for every row. The
+   * planner ranks rows at every step it takes, and this was most of its time.
+   */
+  const faceTotals = (pairs: Iterable<[string, number]>) => {
+    let total = 0;
+    const per = new Map<number, number>();
+    for (const [key, c] of pairs) {
+      const bar = key.indexOf('|');
+      const a = Number(key.slice(0, bar));
+      const b = Number(key.slice(bar + 1));
+      total += c;
+      per.set(a, (per.get(a) ?? 0) + c);
+      per.set(b, (per.get(b) ?? 0) + c);
+    }
+    return (benched: PlayerIndex | undefined) =>
+      benched === undefined ? total : total - (per.get(benched) ?? 0);
+  };
+  const facedWithout = faceTotals(opposed ?? []);
+  const facesWithout = faceTotals(
+    [...(recent?.opposed ?? [])].map((key) => [key, 1] as [string, number]),
+  );
   const costOf = (i: number): number[] => {
     const row = base[i]!;
     let repeats = 0;
-    let faced = 0;
     let echo = 0;
     let restEcho = 0;
-    let faces = 0;
-    const playing: PlayerIndex[] = [];
+    let ghostPartner: PlayerIndex | undefined;
     for (const t of row) {
       if (t[0] === ghost || t[1] === ghost) {
-        if (recent?.rested.has(t[0] === ghost ? t[1] : t[0])) restEcho += 1;
+        ghostPartner = t[0] === ghost ? t[1] : t[0];
+        if (recent?.rested.has(ghostPartner)) restEcho += 1;
         continue;
       }
       repeats += count(partnered, pairKey(t[0], t[1])) ** 2;
       if (recent?.partnered.has(pairKey(t[0], t[1]))) echo += ECHO_PARTNER;
-      playing.push(t[0], t[1]);
     }
-    for (let a = 0; a < playing.length; a++) {
-      for (let b = a + 1; b < playing.length; b++) {
-        const key = pairKey(playing[a]!, playing[b]!);
-        if (opposed) faced += count(opposed, key);
-        if (recent?.opposed.has(key)) faces += 1;
-      }
-    }
+    const faced = facedWithout(ghostPartner);
+    const faces = facesWithout(ghostPartner);
     // the probe sees the teams `assignCourts` will drop as well as the ghost's
     const [squares, sitsAgain] = restCost ? restCost(row) : [0, restEcho];
     const coin = toss[(i - natural + rows) % rows]!;
@@ -348,18 +369,13 @@ function pickRow(
   };
 
 
-  let bestRow = natural;
-  let bestCost = costOf(natural);
-  for (let k = 1; k < rows; k++) {
-    const i = (natural + k) % rows;
-    const c = costOf(i);
-    if (lexLess(c, bestCost)) {
-      bestCost = c;
-      bestRow = i;
-    }
-  }
-  return bestRow;
+  // Walking from the natural row with a stable sort keeps "natural wins
+  // ties", which is what the single-pick version always did.
+  const order = Array.from({ length: rows }, (_, k) => (natural + k) % rows);
+  const costs = new Map(order.map((i) => [i, costOf(i)] as const));
+  return order.sort((a, b) => (lexLess(costs.get(a)!, costs.get(b)!) ? -1 : lexLess(costs.get(b)!, costs.get(a)!) ? 1 : 0));
 }
+
 
 /**
  * Past the end of the circle, re-split each court.
@@ -432,7 +448,7 @@ function binomial(n: number, k: number): number {
 /**
  * The best rest distribution this circle row can lead to.
  *
- * `pickRow` cannot judge rest fairness from the row alone once courts are
+ * `rankRows` cannot judge rest fairness from the row alone once courts are
  * scarce: the row forces one rester (the ghost's partner) but `assignCourts`
  * then drops whole teams on top of that, and the drop it will choose depends on
  * which teams the row offers. Guessing from the ghost alone measurably made
@@ -580,15 +596,13 @@ export function buildAmericanoSchedule(
     return circles.get(cycle)!;
   };
   const circleFor = (turn: number) => circleOf(Math.floor(turn / (M - 1)));
-  let recent: RecentGame | undefined = opts.previous
+  const recent: RecentGame | undefined = opts.previous
     ? recentOf(opts.previous.matches, opts.previous.resting)
     : undefined;
 
   const startIndex = opts.startIndex ?? 0;
   const rotationOffset = opts.rotationOffset ?? 0;
-  const history: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
-  const { rested, opposed } = history;
-  const schedule: RawRound[] = [];
+  const seed: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
 
   /**
    * Playing every candidate row forward costs `rows x C(teams, surplus)`
@@ -596,59 +610,400 @@ export function buildAmericanoSchedule(
    * actually delicate — seven players on one court is 21 — and unaffordable
    * for a thirty-player field, which is also the size where `assignCourts`
    * has already given up on brute force. So it is bounded, and above the
-   * bound `pickRow` optimises for variety alone exactly as it did before.
+   * bound `rankRows` optimises for variety alone exactly as it did before.
    */
   const teamsAfterGhost = M / 2 - (n === M ? 0 : 1);
   const surplus = teamsAfterGhost - Math.min(Math.floor(teamsAfterGhost / 2), courts) * 2;
   const probes = (M - 1) * Math.max(1, binomial(teamsAfterGhost, surplus));
-  const restProbe =
+  const restProbeFor = (w: Walk) =>
     probes <= 4000
-      ? (teams: Team[]) => bestRestCost(teams, n, courts, GHOST, rested, recent?.rested)
+      ? (teams: Team[]) => bestRestCost(teams, n, courts, GHOST, w.history.rested, w.recent?.rested)
       : undefined;
 
-  for (let r = 0; r < rounds; r++) {
+  /**
+   * `probe` is off for the planner: it settles who sits by searching, and the
+   * forward simulation the greedy needs to judge a row would only be paid for
+   * again at every step back.
+   */
+  const rankFor = (w: Walk, r: number, probe = true): number[] => {
     // Wrapping past M-1 necessarily repeats SOME partnerships (spec 9.4), but
-    // not necessarily this row's — see `pickRow`.
+    // not necessarily this row's — see `rankRows`.
     const turn = rotationOffset + r;
-    const base = circleFor(turn);
-    const row = pickRow(
-      base,
+    return rankRows(
+      circleFor(turn),
       turn,
       GHOST,
-      history.partnered,
-      restProbe,
-      opposed,
-      recent,
+      w.history.partnered,
+      probe ? restProbeFor(w) : undefined,
+      w.history.opposed,
+      w.recent,
       opts.random?.('game', turn),
     );
-    let teams: Team[] = base[row]!.map((t) => [...t] as Team);
-    const resters: PlayerIndex[] = [];
+  };
 
-    // 1. the ghost's partner has nobody to play with, so they rest
-    teams = teams.filter((t) => {
+  /** The circle row as it reaches the courts: the ghost's partner rests. */
+  const slate = (r: number, row: number): { teams: Team[]; forced: PlayerIndex[] } => {
+    const forced: PlayerIndex[] = [];
+    const teams = circleFor(rotationOffset + r)[row]!.filter((t) => {
       if (t.includes(GHOST)) {
-        resters.push(t.find((p) => p !== GHOST)!);
+        forced.push(t.find((p) => p !== GHOST)!);
         return false;
       }
       return true;
     });
+    return { teams: teams.map((t) => [...t] as Team), forced };
+  };
 
-    // 2 & 3. fit the slate onto the courts and fold it into history. A drawn
+  const step = (w: Walk, r: number, row: number, drop?: readonly number[]) => {
+    const turn = rotationOffset + r;
+    const { teams, forced } = slate(r, row);
+    const resters = [...forced];
+    const history = cloneHistory(w.history);
+    // Fit the slate onto the courts and fold it into history. A drawn
     // circle's rows are already new games, and re-splitting them would move
     // partners between rows that are meant to share none — which is exactly
     // how a partnership came back the game after it was played. They are only
     // re-split when courts are scarce and benched teams leave rows half-used.
-    const fitted = assignCourts(teams, resters, n, courts, rested, opposed, recent?.rested);
+    const fitted = assignCourts(
+      teams,
+      resters,
+      n,
+      courts,
+      history.rested,
+      history.opposed,
+      w.recent?.rested,
+      drop,
+    );
     const matches =
       turn < M - 1 || (opts.random && surplus <= 0)
         ? fitted.matches
-        : resplitPastCycle(fitted.matches, history, recent, Boolean(opts.random));
+        : resplitPastCycle(fitted.matches, history, w.recent, Boolean(opts.random));
     applyIndexRound(history, matches, resters);
-    recent = recentOf(matches, resters);
-    schedule.push({ index: startIndex + r, matches, resting: resters });
-  }
+    return {
+      next: { history, recent: recentOf(matches, resters) },
+      round: { index: startIndex + r, matches, resting: resters } as RawRound,
+    };
+  };
 
-  return { schedule, stats: history };
+  /**
+   * Every bench this game could have that keeps the sit-outs level, best row
+   * first. Inside the first cycle a row whose PLAYING teams would replay a
+   * partnership is left out entirely: the cycle's promise is that nobody
+   * partners anybody twice, and the planner keeps both promises or neither.
+   */
+  const levelMoves = function* (w: Walk, r: number, relaxed: boolean, ranked: boolean) {
+    const firstCycle = rotationOffset + r < M - 1;
+    const rows = ranked ? rankFor(w, r, false) : Array.from({ length: M - 1 }, (_, i) => i);
+    const later: Move<Walk, RawRound>[] = [];
+    for (const row of rows) {
+      const { teams, forced } = slate(r, row);
+      const benches = levelDrops(
+        teams,
+        forced,
+        teams.length - Math.min(Math.floor(teams.length / 2), courts) * 2,
+        w.history.rested,
+        n,
+        w.recent?.rested,
+      );
+      for (const drop of benches) {
+        const move = () => step(w, r, row, drop);
+        if (firstCycle && replaysPlayed(teams, drop, w.history.partnered)) {
+          if (relaxed) later.push(move);
+          continue;
+        }
+        yield move;
+      }
+    }
+    yield* later;
+  };
+
+  const greedy = (w: Walk, r: number) => step(w, r, rankFor(w, r)[0]!);
+
+  // Off by default, so the acceptance tables still describe the greedy walk;
+  // every real session asks for it (see `lib/rounds.ts`).
+  const { rounds: schedule, end } = opts.planRests
+    ? planLevel<Walk, RawRound>(rounds, { history: seed, recent }, levelMoves, greedy, n, rotationOffset)
+    : runGreedy<Walk, RawRound>(rounds, { history: seed, recent }, greedy);
+
+  return { schedule, stats: end.history };
+}
+
+/** Where a schedule under construction has got to. */
+interface Walk {
+  history: IndexHistory;
+  recent: RecentGame | undefined;
+}
+
+type Move<W, R> = () => { next: W; round: R };
+
+/**
+ * A builder's level moves for one game, best first.
+ *
+ * `relaxed` lets a row replay a partnership (or, for fixed pairs, a fixture)
+ * inside the first cycle — offered only after every option that does not.
+ * `ranked` false skips the ordering: the planner only asks that when it wants
+ * to know whether ANY level move exists.
+ */
+type LevelMoves<W, R> = (w: W, r: number, relaxed: boolean, ranked: boolean) => Iterable<Move<W, R>>;
+
+function runGreedy<W, R>(
+  rounds: number,
+  start: W,
+  greedy: (w: W, r: number) => { next: W; round: R },
+  from = 0,
+  prefix: R[] = [],
+): { rounds: R[]; end: W } {
+  let w = start;
+  const out = [...prefix];
+  for (let r = from; r < rounds; r++) {
+    const { next, round } = greedy(w, r);
+    out.push(round);
+    w = next;
+  }
+  return { rounds: out, end: w };
+}
+
+/**
+ * How many games the planner may lay down before giving up on a level night.
+ * Counted in games rather than milliseconds so every phone arrives at the same
+ * schedule. Most nights are found on the first walk; this is for the ones
+ * where a level night is hard to find or does not exist.
+ */
+const PLAN_BUDGET = 1500;
+
+/**
+ * The budget for a field of `units`. Each game the planner lays down costs
+ * roughly the square of the field — every row is ranked by who has faced
+ * whom — so the budget shrinks as the field grows, keeping the worst case
+ * (a big field where no level night turns up) to a fraction of a second on a
+ * phone instead of several. Up to twenty the full budget applies, which is
+ * where every group size this app is actually used for sits.
+ */
+function planBudget(units: number): number {
+  return Math.max(300, Math.round(PLAN_BUDGET * Math.min(1, (20 / Math.max(1, units)) ** 2)));
+}
+
+/** The most times a walk may overrule the builder's own first choice. */
+const MAX_DISCREPANCIES = 3;
+
+/**
+ * Choose the whole night's benches together instead of one game at a time.
+ *
+ * The greedy choice — the fairest bench for THIS game — paints itself into a
+ * corner. With eighteen players on four courts two people sit each game, and
+ * by the end of the round the two who are still owed a rest must be partners
+ * in a row the circle has not used yet. Usually they are not, so somebody sits
+ * a third time and somebody else plays an extra game: the complaint that
+ * started this.
+ *
+ * So the night is searched. Every game may bench only players among the
+ * least-rested (`levelDrops`), which keeps everyone within one game of
+ * everyone at every point, and a game that leaves the next one no level bench
+ * is never laid down.
+ *
+ * The search is limited-discrepancy rather than plain backtracking. The
+ * builder's ranking is right nearly every time, and when a walk dead-ends the
+ * wrong turn was usually taken much earlier — plain backtracking spends its
+ * whole budget reshuffling the last few games. So the first walk follows the
+ * ranking exactly, the next allows one departure from it anywhere in the
+ * night, then two, then three. A night the ranking already got right comes
+ * out unchanged.
+ *
+ * If no level night exists without replaying a partnership inside the first
+ * cycle, the search runs again allowing that — an uneven number of games is
+ * the worse complaint. Failing both, the longest level stretch found is kept
+ * and the rest is played greedily, which is never worse than before.
+ */
+function planLevel<W, R>(
+  rounds: number,
+  start: W,
+  moves: LevelMoves<W, R>,
+  greedy: (w: W, r: number) => { next: W; round: R },
+  /**
+   * Games per stretch searched on its own. A long night is planned a stretch
+   * at a time, each with a full budget, so a hard second stretch cannot spend
+   * what the first one needed, and one that does not come out level is
+   * contained to itself.
+   *
+   * Stretches must end where everybody has sat out the same number of times,
+   * or the next one inherits a corner it cannot see. With the same number
+   * sitting every game, one game per player (or per pair) is always such a
+   * point — and it is also exactly what the app calls a round. A cycle of the
+   * circle is NOT, for an even field: it is one game short, and planning to
+   * it locked in benches the following game could not live with.
+   */
+  chunk: number,
+  /** where game 0 sits in the cycle, so stretches end where cycles do */
+  offset: number,
+  budget = planBudget(chunk),
+): { rounds: R[]; end: W } {
+  const size = Math.max(1, chunk);
+  const out: R[] = [];
+  let w = start;
+  let from = 0;
+  while (from < rounds) {
+    const to = Math.min(rounds, from + size - ((offset + from) % size));
+    const part = planStretch(from, to, rounds, w, moves, greedy, budget);
+    out.push(...part.rounds);
+    w = part.end;
+    from = to;
+  }
+  return { rounds: out, end: w };
+}
+
+/** `planLevel` for games `from` to `to`. */
+function planStretch<W, R>(
+  from: number,
+  to: number,
+  /** the whole night: a stretch must not end where the next one cannot start */
+  rounds: number,
+  start: W,
+  moves: LevelMoves<W, R>,
+  greedy: (w: W, r: number) => { next: W; round: R },
+  budget: number,
+): { rounds: R[]; end: W } {
+  let laid = 0;
+  let best: { rounds: R[]; end: W } = { rounds: [], end: start };
+  const path: R[] = [];
+
+  const stuck = (w: W, r: number, relaxed: boolean) =>
+    moves(w, r, relaxed, false)[Symbol.iterator]().next().done === true;
+
+  const walk = (w: W, r: number, relaxed: boolean, left: number): boolean => {
+    if (r === to) return true;
+    let taken = 0;
+    for (const move of moves(w, r, relaxed, true)) {
+      // every option after the first is a departure from the ranking
+      if (taken > 0 && left === 0) return false;
+      if (laid >= budget) return false;
+      laid++;
+      const { next, round } = move();
+      if (r + 1 < rounds && stuck(next, r + 1, relaxed)) continue;
+      const cost = taken === 0 ? 0 : 1;
+      taken++;
+      path.push(round);
+      if (path.length > best.rounds.length) best = { rounds: [...path], end: next };
+      if (walk(next, r + 1, relaxed, left - cost)) return true;
+      path.pop();
+    }
+    return false;
+  };
+
+  // each pass has a budget of its own, so a strict pass that finds nothing
+  // cannot starve the relaxed one
+  for (const relaxed of [false, true]) {
+    laid = 0;
+    for (let allowance = 0; allowance <= MAX_DISCREPANCIES && laid < budget; allowance++) {
+      path.length = 0;
+      if (walk(start, from, relaxed, allowance)) return best;
+    }
+  }
+  return runGreedy(to, best.end, greedy, from + best.rounds.length, best.rounds);
+}
+
+/**
+ * Sit-out counts, sorted, per history. Every row of one game asks for the same
+ * bar, and a planner state's `rested` map is never written to once built.
+ */
+const sortedRests = new WeakMap<Map<number, number>, Map<number, number[]>>();
+
+/** Whether the units left in play after `drop` include one already played. */
+function replaysPlayed(units: Team[], drop: readonly number[], played: Map<string, number>): boolean {
+  const out = new Set(drop);
+  return units.some((u, i) => !out.has(i) && count(played, pairKey(u[0], u[1])) > 0);
+}
+
+/**
+ * The benches for one slate that keep everybody within one sit-out of
+ * everybody else, best first.
+ *
+ * `k` people must sit (the forced plus two per benched unit). Line the field
+ * up by sit-outs so far; the k-th lowest count is the bar. Anyone under it has
+ * to sit, anyone over it has to play, and only those exactly on it are a
+ * choice. A unit holding one of each can do neither, so the slate has no level
+ * bench at all. Among the free choices, units that sat out last game go last.
+ *
+ * Works for any slate of two-member units: partnerships in the open draw and
+ * the mixed one, fixtures in fixed pairs.
+ */
+function levelDrops(
+  units: Team[],
+  forced: readonly number[],
+  surplus: number,
+  rested: Map<number, number>,
+  n: number,
+  justRested: ReadonlySet<number> = new Set(),
+  /**
+   * A mixed draw's two sides, when there are two. Every court takes two from
+   * each, so a side with more people in it simply plays less per head — being
+   * level ACROSS the sides is arithmetic nobody can meet. Each side is held
+   * level within itself instead, against a bar of its own. Every unit is then
+   * one from each side, so each benched unit sits one of each.
+   */
+  sides?: readonly (readonly number[])[],
+  limit = 4,
+): number[][] {
+  const groups = sides ?? [Array.from({ length: n }, (_, i) => i)];
+  const perUnit = sides ? 1 : 2;
+  const barOf = new Map<number, number>();
+  let resting = 0;
+  for (let g = 0; g < groups.length; g++) {
+    const members = groups[g]!;
+    const inGroup = new Set(members);
+    const k = forced.filter((p) => inGroup.has(p)).length + perUnit * Math.max(0, surplus);
+    resting += k;
+    if (k === 0 || members.length === 0) {
+      // nobody from this side sits: its bar is below everyone
+      for (const p of members) barOf.set(p, -Infinity);
+      continue;
+    }
+    let cache = sortedRests.get(rested);
+    if (!cache) sortedRests.set(rested, (cache = new Map()));
+    let sorted = cache.get(g);
+    if (!sorted || sorted.length !== members.length) {
+      sorted = members.map((p) => count(rested, p)).sort((a, b) => a - b);
+      cache.set(g, sorted);
+    }
+    const bar = sorted[Math.min(k, members.length) - 1]!;
+    for (const p of members) barOf.set(p, bar);
+  }
+  if (resting === 0) return [[]];
+  const vs = (p: number) => count(rested, p) - (barOf.get(p) ?? 0);
+  if (forced.some((p) => vs(p) > 0)) return [];
+
+  const must: number[] = [];
+  const free: number[] = [];
+  for (let i = 0; i < units.length; i++) {
+    const c = units[i]!.map(vs);
+    const under = c.some((x) => x < 0);
+    const over = c.some((x) => x > 0);
+    if (under && over) return [];
+    if (under) must.push(i);
+    else if (!over) free.push(i);
+  }
+  const need = surplus - must.length;
+  if (need < 0 || need > free.length) return [];
+
+  const again = (i: number) => units[i]!.filter((p) => justRested.has(p)).length;
+  free.sort((a, b) => again(a) - again(b));
+
+  const out: number[][] = [];
+  const pick: number[] = [];
+  const choose = (from: number): void => {
+    if (out.length >= limit) return;
+    if (pick.length === need) {
+      out.push([...must, ...pick].sort((a, b) => a - b));
+      return;
+    }
+    for (let i = from; i <= free.length - (need - pick.length); i++) {
+      pick.push(free[i]!);
+      choose(i + 1);
+      pick.pop();
+      if (out.length >= limit) return;
+    }
+  };
+  choose(0);
+  return out;
 }
 
 function applyIndexRound(h: IndexHistory, matches: RawMatch[], resters: PlayerIndex[]): void {
@@ -686,12 +1041,18 @@ function assignCourts(
   opposed: Map<string, number>,
   /** who sat out the game before; among equally fair drops, bench others */
   justRested: ReadonlySet<PlayerIndex> = new Set(),
+  /** the bench, already decided by `planLevel`; skips the choice below */
+  chosenDrop?: readonly number[],
 ): { matches: RawMatch[] } {
   let pool = [...teams];
 
   const courtsInPlay = Math.min(Math.floor(pool.length / 2), courts);
   const surplus = pool.length - courtsInPlay * 2;
-  if (surplus > 0) {
+  if (chosenDrop) {
+    const drop = new Set(chosenDrop);
+    for (const i of chosenDrop) resters.push(...pool[i]!);
+    pool = pool.filter((_, i) => !drop.has(i));
+  } else if (surplus > 0) {
     const candidates = combinations(pool.length, surplus);
     const score = (idx: number[]): [number, number, number] => {
       const sim = new Map(rested);
@@ -738,6 +1099,12 @@ function assignCourts(
     pool = pool.filter((_, i) => !drop.has(i));
   }
 
+  return { matches: matchCourts(pool, opposed) };
+}
+
+/** Pair the teams left in play onto courts, greedily avoiding repeat opponents. */
+function matchCourts(teams: Team[], opposed: Map<string, number>): RawMatch[] {
+  const pool = [...teams];
   const matches: RawMatch[] = [];
   while (pool.length) {
     const A = pool.shift()!;
@@ -754,8 +1121,7 @@ function assignCourts(
     const B = pool.splice(bestIdx, 1)[0]!;
     matches.push({ courtIndex: matches.length, teamA: A, teamB: B });
   }
-
-  return { matches };
+  return matches;
 }
 
 /* ------------------------------------------------------------------ *
@@ -790,30 +1156,33 @@ export function buildMixicanoSchedule(
   const m = Math.max(groupA.length, groupB.length);
   const startIndex = opts.startIndex ?? 0;
   const rotationOffset = opts.rotationOffset ?? 0;
-  const history: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
-  const { rested, opposed } = history;
-  const schedule: RawRound[] = [];
+  const seed: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
 
-  if (m === 0) return { schedule, stats: history };
+  if (m === 0) return { schedule: [], stats: seed };
 
   const inA = new Set(groupA);
 
-  for (let r = 0; r < rounds; r++) {
-    const turn = rotationOffset + r;
-    const row = turn % m;
+  /** Row `row` of the bipartite circle: who partners whom, and who drew a pad. */
+  const slate = (row: number): { teams: Team[]; forced: PlayerIndex[] } => {
     const teams: Team[] = [];
-    const resters: PlayerIndex[] = [];
-
+    const forced: PlayerIndex[] = [];
     for (let i = 0; i < m; i++) {
       const a = groupA[i];
       const b = groupB[(i + row) % m];
       if (a === undefined && b === undefined) continue;
-      if (a === undefined) resters.push(b!);
-      else if (b === undefined) resters.push(a);
+      if (a === undefined) forced.push(b!);
+      else if (b === undefined) forced.push(a);
       else teams.push([a, b]);
     }
+    return { teams, forced };
+  };
 
-    const fitted = assignCourts(teams, resters, n, courts, rested, opposed);
+  const step = (w: Walk, r: number, row: number, drop?: readonly number[]) => {
+    const turn = rotationOffset + r;
+    const { teams, forced } = slate(row);
+    const resters = [...forced];
+    const history = cloneHistory(w.history);
+    const fitted = assignCourts(teams, resters, n, courts, history.rested, history.opposed, undefined, drop);
     // Same reasoning as the open draw: once the bipartite cycle is spent the
     // pairings repeat anyway, and a mixed court has a second legal split that
     // the circle never reaches. Only two, not three — the third would put two
@@ -834,10 +1203,53 @@ export function buildMixicanoSchedule(
             return { courtIndex: match.courtIndex, teamA, teamB };
           });
     applyIndexRound(history, matches, resters);
-    schedule.push({ index: startIndex + r, matches, resting: resters });
-  }
+    return {
+      next: { history, recent: recentOf(matches, resters) },
+      round: { index: startIndex + r, matches, resting: resters } as RawRound,
+    };
+  };
 
-  return { schedule, stats: history };
+  /**
+   * The bipartite circle is walked in order by the greedy path. The planner
+   * may take its rows in any order — every order still pairs each side with
+   * the other exactly once per cycle — and looks at them starting from the
+   * natural one, so a night that was already level comes out the same.
+   */
+  const levelMoves = function* (w: Walk, r: number, relaxed: boolean) {
+    const turn = rotationOffset + r;
+    const firstCycle = turn < m;
+    const later: Move<Walk, RawRound>[] = [];
+    for (let k = 0; k < m; k++) {
+      const row = (turn + k) % m;
+      const { teams, forced } = slate(row);
+      const benches = levelDrops(
+        teams,
+        forced,
+        teams.length - Math.min(Math.floor(teams.length / 2), courts) * 2,
+        w.history.rested,
+        n,
+        w.recent?.rested,
+        [groupA, groupB],
+      );
+      for (const drop of benches) {
+        const move = () => step(w, r, row, drop);
+        if (firstCycle && replaysPlayed(teams, drop, w.history.partnered)) {
+          if (relaxed) later.push(move);
+          continue;
+        }
+        yield move;
+      }
+    }
+    yield* later;
+  };
+
+  const greedy = (w: Walk, r: number) => step(w, r, (rotationOffset + r) % m);
+  const start: Walk = { history: seed, recent: undefined };
+  const { rounds: schedule, end } = opts.planRests
+    ? planLevel<Walk, RawRound>(rounds, start, levelMoves, greedy, m, rotationOffset)
+    : runGreedy<Walk, RawRound>(rounds, start, greedy);
+
+  return { schedule, stats: end.history };
 }
 
 /**
@@ -1056,93 +1468,130 @@ export function buildTeamSchedule(
 
   const startIndex = opts.startIndex ?? 0;
   const rotationOffset = opts.rotationOffset ?? 0;
-  const history: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
-  const { rested, opposed } = history;
-  const schedule: RawTeamRound[] = [];
+  const seed: IndexHistory = opts.seed ? cloneHistory(opts.seed) : emptyHistory<PlayerIndex>();
 
   // Same idea one level up, and cheaper: a fixture is one unit, so the bye and
   // any dropped fixtures are the whole story.
   const fixturesAfterGhost = M / 2 - (nTeams === M ? 0 : 1);
   const teamSurplus = Math.max(0, fixturesAfterGhost - courts);
   const teamProbes = (M - 1) * Math.max(1, binomial(fixturesAfterGhost, teamSurplus));
-  const restProbe =
-    teamProbes <= 4000
-      ? (fixtures: Team[]): [number, number] => [
-          bestTeamRestCost(fixtures, nTeams, courts, GHOST, rested),
-          0,
-        ]
-      : undefined;
 
-  for (let g = 0; g < games; g++) {
-    // `opposed` rather than `partnered`: a circle entry here is a FIXTURE, so
-    // the thing that would repeat on a wrap is two pairs meeting again.
-    const row = pickRow(base, rotationOffset + g, GHOST, history.opposed, restProbe, history.opposed);
-    let fixtures = base[row]!.map((t) => [...t] as Team);
-    const resters: TeamIndex[] = [];
+  // `opposed` rather than `partnered`: a circle entry here is a FIXTURE, so
+  // the thing that would repeat on a wrap is two pairs meeting again.
+  const rankFor = (w: Walk, g: number, probe = true): number[] =>
+    rankRows(
+      base,
+      rotationOffset + g,
+      GHOST,
+      w.history.opposed,
+      probe && teamProbes <= 4000
+        ? (fixtures: Team[]): [number, number] => [
+            bestTeamRestCost(fixtures, nTeams, courts, GHOST, w.history.rested),
+            0,
+          ]
+        : undefined,
+      w.history.opposed,
+    );
 
-    // the ghost's opponent has nobody to play, so they get the bye
-    fixtures = fixtures.filter((f) => {
+  /** The circle row as it reaches the courts: the ghost's opponent has a bye. */
+  const slate = (row: number): { fixtures: Team[]; forced: TeamIndex[] } => {
+    const forced: TeamIndex[] = [];
+    const fixtures = base[row]!.filter((f) => {
       if (f.includes(GHOST)) {
-        resters.push(f.find((x) => x !== GHOST)!);
+        forced.push(f.find((x) => x !== GHOST)!);
         return false;
       }
       return true;
     });
+    return { fixtures: fixtures.map((f) => [...f] as Team), forced };
+  };
 
-    // more fixtures than courts: drop whole fixtures, levelling the byes
+  /** Greedy bench: whole fixtures, levelling the byes by sum of squares. */
+  const greedyDrop = (fixtures: Team[], forced: TeamIndex[], rested: Map<TeamIndex, number>): number[] => {
     const surplus = Math.max(0, fixtures.length - Math.min(fixtures.length, courts));
-    if (surplus > 0) {
-      const candidates = combinations(fixtures.length, surplus);
-      const score = (idx: number[]): [number, number] => {
-        const sim = new Map(rested);
-        for (const p of resters) sim.set(p, count(sim, p) + 1);
-        for (const i of idx) for (const p of fixtures[i]!) sim.set(p, count(sim, p) + 1);
-        const counts = Array.from({ length: nTeams }, (_, i) => count(sim, i));
-        return [
-          counts.reduce((s, x) => s + x * x, 0),
-          Math.max(...counts) - Math.min(...counts),
-        ];
-      };
-
-      let best: number[] = [];
-      let bestScore: [number, number] | null = null;
-      if (candidates.length <= 5000) {
-        for (const idx of candidates) {
-          const s = score(idx);
-          if (!bestScore || s[0] < bestScore[0] || (s[0] === bestScore[0] && s[1] < bestScore[1])) {
-            bestScore = s;
-            best = idx;
-          }
-        }
-      } else {
-        fixtures.sort(
-          (a, b) =>
-            count(rested, a[0]) + count(rested, a[1]) - (count(rested, b[0]) + count(rested, b[1])),
-        );
-        best = Array.from({ length: surplus }, (_, i) => i);
-      }
-      const drop = new Set(best);
-      for (const i of best) resters.push(...fixtures[i]!);
-      fixtures = fixtures.filter((_, i) => !drop.has(i));
+    if (surplus === 0) return [];
+    const candidates = combinations(fixtures.length, surplus);
+    if (candidates.length > 5000) {
+      const order = fixtures
+        .map((f, i) => [i, count(rested, f[0]) + count(rested, f[1])] as const)
+        .sort((a, b) => a[1] - b[1]);
+      return order.slice(0, surplus).map(([i]) => i);
     }
+    const score = (idx: number[]): [number, number] => {
+      const sim = new Map(rested);
+      for (const p of forced) sim.set(p, count(sim, p) + 1);
+      for (const i of idx) for (const p of fixtures[i]!) sim.set(p, count(sim, p) + 1);
+      const counts = Array.from({ length: nTeams }, (_, i) => count(sim, i));
+      return [counts.reduce((s, x) => s + x * x, 0), Math.max(...counts) - Math.min(...counts)];
+    };
+    let best: number[] = [];
+    let bestScore: [number, number] | null = null;
+    for (const idx of candidates) {
+      const sc = score(idx);
+      if (!bestScore || lexLess(sc, bestScore)) {
+        bestScore = sc;
+        best = idx;
+      }
+    }
+    return best;
+  };
 
-    const matches: RawTeamMatch[] = fixtures.map((f, i) => ({
-      courtIndex: i,
-      teamA: f[0],
-      teamB: f[1],
-    }));
-
+  const step = (w: Walk, g: number, row: number, drop?: readonly number[]) => {
+    const { fixtures, forced } = slate(row);
+    const history = cloneHistory(w.history);
+    const benched = drop ?? greedyDrop(fixtures, forced, history.rested);
+    const out = new Set(benched);
+    const resters: TeamIndex[] = [...forced];
+    for (const i of benched) resters.push(...fixtures[i]!);
+    const matches: RawTeamMatch[] = fixtures
+      .filter((_, i) => !out.has(i))
+      .map((f, i) => ({ courtIndex: i, teamA: f[0], teamB: f[1] }));
     for (const m of matches) {
-      bump(opposed, pairKey(m.teamA, m.teamB));
+      bump(history.opposed, pairKey(m.teamA, m.teamB));
       bump(history.played, m.teamA);
       bump(history.played, m.teamB);
     }
-    for (const p of resters) bump(rested, p);
+    for (const p of resters) bump(history.rested, p);
+    return {
+      next: { history, recent: { partnered: new Set<string>(), opposed: new Set<string>(), rested: new Set(resters) } },
+      round: { index: startIndex + g, matches, resting: resters } as RawTeamRound,
+    };
+  };
 
-    schedule.push({ index: startIndex + g, matches, resting: resters });
-  }
+  /** As for individuals; a fixture already played is what may not come back. */
+  const levelMoves = function* (w: Walk, g: number, relaxed: boolean, ranked: boolean) {
+    const firstCycle = rotationOffset + g < M - 1;
+    const rows = ranked ? rankFor(w, g, false) : Array.from({ length: M - 1 }, (_, i) => i);
+    const later: Move<Walk, RawTeamRound>[] = [];
+    for (const row of rows) {
+      const { fixtures, forced } = slate(row);
+      const benches = levelDrops(
+        fixtures,
+        forced,
+        fixtures.length - Math.min(fixtures.length, courts),
+        w.history.rested,
+        nTeams,
+        w.recent?.rested,
+      );
+      for (const drop of benches) {
+        const move = () => step(w, g, row, drop);
+        if (firstCycle && replaysPlayed(fixtures, drop, w.history.opposed)) {
+          if (relaxed) later.push(move);
+          continue;
+        }
+        yield move;
+      }
+    }
+    yield* later;
+  };
 
-  return { schedule, stats: history };
+  const greedy = (w: Walk, g: number) => step(w, g, rankFor(w, g)[0]!);
+  const start: Walk = { history: seed, recent: undefined };
+  const { rounds: schedule, end } = opts.planRests
+    ? planLevel<Walk, RawTeamRound>(games, start, levelMoves, greedy, nTeams, rotationOffset)
+    : runGreedy<Walk, RawTeamRound>(games, start, greedy);
+
+  return { schedule, stats: end.history };
 }
 
 /**

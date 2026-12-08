@@ -135,6 +135,7 @@ export function buildAmericanoRounds(
     previous: before ? indexRound(before, ids) : undefined,
     // keyed on the session, so a reload redraws exactly the same night
     random: (...parts) => seededRng(t.id, 'americano', ...parts),
+    planRests: true,
   });
   return schedule.map((r) => materializeRound(r, ids, newId));
 }
@@ -242,6 +243,7 @@ export function buildMixicanoRounds(
     seed,
     startIndex,
     rotationOffset: startIndex,
+    planRests: true,
   });
   return schedule.map((r) => materializeRound(r, ids, newId));
 }
@@ -379,6 +381,7 @@ export function buildTeamRounds(
     seed,
     startIndex,
     rotationOffset: startIndex,
+    planRests: true,
   });
   return schedule.map((r) => materializeTeamRound(r, teams, newId));
 }
