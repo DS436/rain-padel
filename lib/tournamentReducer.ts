@@ -271,6 +271,16 @@ export function dropOutProblem(t: Tournament, playerId: Id): string | null {
 
 /* ------------------------------ reducer ------------------------------ */
 
+/** Whether two bracket games put the same pairs against each other, court by court. */
+function sameEntrants(a: Round, b: Round): boolean {
+  if (a.matches.length !== b.matches.length) return false;
+  const side = (ids: readonly Id[]) => [...ids].sort().join('+');
+  return a.matches.every((m, i) => {
+    const o = b.matches[i]!;
+    return side(m.teamA) === side(o.teamA) && side(m.teamB) === side(o.teamB);
+  });
+}
+
 export function createReducer(deps: Deps) {
   return function reducer(state: State, action: Action): State {
     switch (action.type) {
@@ -307,6 +317,14 @@ export function createReducer(deps: Deps) {
         if (knockoutStageOf(t, next)) {
           const round = buildKnockoutRound(t, next, deps.newId);
           if (!round) return state;
+          // Back from the final to check a semi, then Next: if the same pairs
+          // still go through, the final already on file — scores and all — is
+          // the right one. Rebuilding it wiped a score somebody had typed.
+          // Only a changed result upstream means a different game.
+          const existing = t.rounds[next];
+          if (existing && sameEntrants(existing, round)) {
+            return { ...state, tournament: { ...t, currentRound: next } };
+          }
           return {
             ...state,
             tournament: {
@@ -615,17 +633,29 @@ export function createReducer(deps: Deps) {
         // A round that never happened — cancelled, abandoned, or entered twice.
         if (t.rounds.length <= 1) return state; // always keep something to play
         if (!t.rounds[action.index]) return state;
+        // A bracket game is one rung of a fixed ladder: taking it out leaves
+        // the next rung with no winners to draw from. Cancelling the knockout
+        // is how a bracket comes off.
+        if (t.knockout && action.index >= t.knockout.fromGame) return state;
 
         const rounds = t.rounds
           .filter((_, i) => i !== action.index)
           .map((r, i) => ({ ...r, index: i }));
 
+        // A group game before the bracket moves the bracket down with
+        // everything else. Left where it was, the semi-finals read as a group
+        // game, the plan had no room for the final, and Next on the semis
+        // finished the night with no champion.
+        const knockout = t.knockout ? { ...t.knockout, fromGame: t.knockout.fromGame - 1 } : null;
+
         // A precomputed format keeps rounds and plannedRounds in lockstep
         // because the whole schedule is materialised upfront. An adaptive one
         // generates on demand, so its target just steps down by one and the
-        // session carries on.
-        const plannedRounds =
-          isPrecomputed(t.format)
+        // session carries on. A bracket is neither: it runs to its final,
+        // which is not built until the round before it is played.
+        const plannedRounds = knockout
+          ? knockout.fromGame + bracketRounds(knockout.size)
+          : isPrecomputed(t.format)
             ? Math.max(rounds.length, 1)
             : Math.max(t.plannedRounds - 1, rounds.length, 1);
 
@@ -635,7 +665,7 @@ export function createReducer(deps: Deps) {
         );
 
         return {
-          tournament: { ...t, rounds, plannedRounds, currentRound: Math.max(0, currentRound) },
+          tournament: { ...t, rounds, knockout, plannedRounds, currentRound: Math.max(0, currentRound) },
           notice: null,
         };
       }

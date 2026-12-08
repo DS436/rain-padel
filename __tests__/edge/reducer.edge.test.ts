@@ -521,15 +521,14 @@ describe('knockout edges', () => {
     expect(t(next).rounds[1]).toBe(bracket);
   });
 
-  // BUG: lib/tournamentReducer.ts:614-641 (DELETE_ROUND). Deleting a group
+  // FIXED (was a bug in DELETE_ROUND). Deleting a group
   // game that sits before the bracket shifts every later round down by one, but
   // `knockout.fromGame` is not shifted with it. The semi-finals are now at an
   // index knockoutStageOf() reads as group stage: the stage labels vanish,
   // `inKnockout` is false, plannedRounds (precomputed: rounds.length) leaves no
   // room for the final, and Next on the scored semis FINISHES the night with
-  // no final played and no champion. The Delete button is shown on any past
-  // game during a bracket, so this is one confirm away.
-  it.fails('deleting a group game before the bracket keeps the bracket intact', () => {
+  // no final played and no champion. `fromGame` now moves down with the rest.
+  it('deleting a group game before the bracket keeps the bracket intact', () => {
     const { run, playThrough, scoreAll, state } = ko();
     let s = playThrough(state, 1); // two group games scored
     s = run(s, { type: 'START_KNOCKOUT', size: 4, thirdPlace: false });
@@ -547,15 +546,16 @@ describe('knockout edges', () => {
     expect(champion(t(s))).not.toBeNull();
   });
 
-  // BUG: lib/tournamentReducer.ts:307-317 together with :353. In a
+  // FIXED (was a bug in ADVANCE_ROUND + UNDO_ADVANCE). In a
   // precomputed format UNDO_ADVANCE keeps later rounds and their scores, but
   // inside a bracket ADVANCE_ROUND always rebuilds the next game from scratch
   // (fresh ids, null scores) even when it already exists and its entrants have
   // not changed. Going back from the final to check a semi-final score and
   // pressing Next again silently wipes any final / third-place score already
   // typed. The confirm in LiveView.goBack only fires for adaptive formats, so
-  // an Americano night gets no warning at all.
-  it.fails('stepping back from the final and forward again keeps scores already on the final', () => {
+  // an Americano night gets no warning at all. Next now keeps the final when
+  // the same pairs still go through.
+  it('stepping back from the final and forward again keeps scores already on the final', () => {
     const { run, scoreAll, state, reducer } = ko();
     let s = run(scoreAll(state, 0), { type: 'START_KNOCKOUT', size: 4, thirdPlace: true });
     s = run(scoreAll(s, 1), { type: 'ADVANCE_ROUND' });
@@ -567,6 +567,31 @@ describe('knockout edges', () => {
     s = run(s, { type: 'UNDO_ADVANCE' }, { type: 'ADVANCE_ROUND' });
     expect(t(s).currentRound).toBe(2);
     expect(t(s).rounds[2]!.matches[1]!.scoreA).toBe(16);
+  });
+
+  it('a semi-final result changed on the way back still redraws the final', () => {
+    const { run, scoreAll, state, reducer } = ko();
+    let s = run(scoreAll(state, 0), { type: 'START_KNOCKOUT', size: 4, thirdPlace: false });
+    s = run(scoreAll(s, 1), { type: 'ADVANCE_ROUND' });
+    const before = t(s).rounds[2]!.matches[0]!;
+    s = reducer(s, { type: 'SET_SCORE', roundIndex: 2, matchId: before.id, scoreA: 16, scoreB: 9 });
+
+    // back to the semis, and the first semi now goes the other way
+    s = run(s, { type: 'UNDO_ADVANCE' });
+    const semi = t(s).rounds[1]!.matches[0]!;
+    s = reducer(s, { type: 'SET_SCORE', roundIndex: 1, matchId: semi.id, scoreA: 3, scoreB: 16 });
+    s = run(s, { type: 'ADVANCE_ROUND' });
+
+    const final = t(s).rounds[2]!.matches[0]!;
+    expect([...final.teamA, ...final.teamB]).not.toEqual([...before.teamA, ...before.teamB]);
+    expect(final.scoreA).toBeNull(); // a different final, so no score carried over
+  });
+
+  it('a bracket game cannot be deleted on its own', () => {
+    const { run, playThrough, state } = ko();
+    let s = playThrough(state, 1);
+    s = run(s, { type: 'START_KNOCKOUT', size: 4, thirdPlace: false });
+    expect(run(s, { type: 'DELETE_ROUND', index: t(s).knockout!.fromGame })).toBe(s);
   });
 
   it('CANCEL_KNOCKOUT returns to a live leaderboard with the group games intact', () => {
