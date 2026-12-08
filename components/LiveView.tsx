@@ -412,23 +412,28 @@ export function LiveView() {
                     >
                       Clear scores
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            `Delete ${slate} ${roundIndex + 1}? Its scores go with it and the later games renumber.`,
-                          )
-                        ) {
-                          dispatch({ type: 'DELETE_ROUND', index: roundIndex });
-                          setViewing(null);
-                        }
-                      }}
-                      disabled={tournament.rounds.length <= 1}
-                      className="inline-flex min-h-11 items-center px-1 text-sm font-medium text-danger active:opacity-60 disabled:opacity-40"
-                    >
-                      Delete {slate}
-                    </button>
+                    {/* A bracket game cannot come out on its own — the next
+                        rung is drawn from its winners. Cancelling the
+                        knockout is how a bracket comes off. */}
+                    {stage ? null : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Delete ${slate} ${roundIndex + 1}? Its scores go with it and the later games renumber.`,
+                            )
+                          ) {
+                            dispatch({ type: 'DELETE_ROUND', index: roundIndex });
+                            setViewing(null);
+                          }
+                        }}
+                        disabled={tournament.rounds.length <= 1}
+                        className="inline-flex min-h-11 items-center px-1 text-sm font-medium text-danger active:opacity-60 disabled:opacity-40"
+                      >
+                        Delete {slate}
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : null}

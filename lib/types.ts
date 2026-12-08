@@ -291,6 +291,12 @@ export interface ScheduleOptions {
    * what the acceptance tables assert on.
    */
   random?: (...parts: (string | number)[]) => () => number;
+  /**
+   * Plan the whole batch's sit-outs together so nobody is ever more than one
+   * game ahead of anybody (`planLevel`), instead of choosing each game's
+   * bench on its own. Every session the app builds asks for it.
+   */
+  planRests?: boolean;
 }
 
 /* ------------------------------------------------------------------ */
